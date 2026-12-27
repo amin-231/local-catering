@@ -4,6 +4,8 @@ White-label web application for independent and family-run catering businesses. 
 
 Built with **React 19**, **TypeScript**, **Vite 8 (Rolldown)**, **React Router 7**, **Tailwind CSS 4**, **Firebase 13 (Auth + Cloud Firestore)**, **Lucide Icons**, **Oxlint**, and **PWA** installability.
 
+**Live Demo:** https://local-catering-demo.web.app *(populated with fictional sample menu items, photos, customers, and orders — admin access available on request or via your own Firebase project)*
+
 ---
 
 ## Highlights
