@@ -1,0 +1,17 @@
+{
+  "name": "Local Catering",
+  "short_name": "Local Catering",
+  "description": "Fresh homemade catering — browse menu, customize dietary & spice preferences, and manage orders.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#d97706",
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

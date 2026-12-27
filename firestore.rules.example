@@ -1,0 +1,677 @@
+rules_version = '2';
+
+// =========================================================================
+// Local Catering Web App — Cloud Firestore Security Rules
+// =========================================================================
+//
+// Auth Model
+//   - Public (unauthenticated): Read-only access to non-PII storefront
+//     catalog, site settings, and the Home page kitchen photo gallery.
+//   - Customer (authenticated): Scoped access to their own `customers`
+//     record (matched by `uid` or lowercase `email` for first-time linking)
+//     and their own `orders` (matched via `isCustomerOwner(customerId)`).
+//   - Admin: Single verified admin email checked in `isAdmin()`.
+//
+// Collections
+//   - categories/{docId}   : Public read; Admin write (menu categories, no PII)
+//   - menuItems/{docId}    : Public read; Admin write (menu items, no PII)
+//   - siteSettings/{docId} : Public read; Admin write (business, policy,
+//                            operations, availability, customOptions, schedules)
+//   - savedImages/{docId}  : Admin full access (reusable dish photo library;
+//                            selected photos are copied into `menuItems.imageUrl`)
+//   - realPhotos/{docId}   : Public read; Admin write (authentic kitchen gallery)
+//   - showcaseMedia/{slot} : Public read; Admin write (editable storefront banners & cards)
+//   - customers/{docId}    : Admin full; Owner read/create/update (no delete;
+//                            contains PII — never expose broadly)
+//   - orders/{docId}       : Admin full; Owner read/create/cancel-flow update
+//                            (no delete; contains PII)
+//
+// Key Invariants
+//   - Default deny at root (`match /{document=**}`).
+//   - Strict field allowlists (`hasOnly`) and required-field checks (`hasAll`)
+//     on all customer-writable and validated image collections.
+//   - String lengths, list sizes, and numeric ranges are explicitly bounded
+//     to prevent 1 MiB payload / resource-exhaustion attacks.
+//   - Server timestamps (`createdAt == request.time`) enforced on create and
+//     kept immutable on update where required.
+//   - Admin-only internal fields (customer `notes`; order `orderDiscountNote`,
+//     `adminCancelNote`, `changeLog`, lifecycle timestamps, pause/decline
+//     metadata) are forbidden on customer create and immutable for customers.
+//
+// Important Notes
+//   - Lowercase Emails: All email comparisons expect stored emails to be
+//     lowercase so exact `email ==` checks match Firestore query filters
+//     (e.g., `syncCustomerAccount`'s `where("email", "==", email)`).
+//   - Client-Side vs. Server-Side Checks:
+//       * Enforced here: auth/ownership, strict schemas, size/range bounds,
+//         `cancelMode`, `gotGroceriesAt` lock, `customerCancelPaused`,
+//         `totalAmount < maxSelfCancelTotal`, and arithmetic consistency of
+//         `totalAmount == subtotalAmount + deliveryFee + taxAmount (±0.02)`.
+//       * Enforced client-side only (not in rules): short-notice cutoff
+//         (`minHoursBeforeEventForSelfCancel` in `src/lib/cancelPolicy.ts`),
+//         item-level pricing vs. `menuItems`, `deliveryFee`/`taxAmount` vs.
+//         `siteSettings/operations`, and `orderNumber` uniqueness.
+//   - Date/Time Strings: Regex helpers validate format only, not calendar
+//     logic (e.g., `2026-02-31`). Firestore `timestamp` is used for `createdAt`.
+//
+// =========================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // Helper Functions
+    // =========================================================================
+
+    // True when the request comes from any signed-in Firebase Auth user.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // True only for the single bootstrapped admin email (lowercased for safety).
+    // Uses the trusted Auth token claim rather than any client-supplied field.
+    function isAdmin() {
+      return isAuthenticated()
+        && request.auth.token.email != null
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == "admin@test.com";
+    }
+
+    // Exact equality check between a stored lowercase email and the token email.
+    // Exact `==` is required (not `.lower()`) so Firestore can prove query safety
+    // for `syncCustomerAccount`'s `where("email", "==", email)` query.
+    function emailMatchesToken(email) {
+      return isAuthenticated()
+        && request.auth.token.email != null
+        && request.auth.token.email is string
+        && email == request.auth.token.email.lower();
+    }
+
+    // True when `customerId` is either the caller's Auth UID (legacy records)
+    // or a `customers/{docId}` document whose linked `uid` matches the caller.
+    function isCustomerOwner(customerId) {
+      return isAuthenticated()
+        && customerId is string
+        && customerId.size() > 0
+        && (
+          customerId == request.auth.uid
+          || (
+            exists(/databases/$(database)/documents/customers/$(customerId))
+            && 'uid' in get(/databases/$(database)/documents/customers/$(customerId)).data
+            && get(/databases/$(database)/documents/customers/$(customerId)).data.uid == request.auth.uid
+          )
+        );
+    }
+
+    // Ensures all required keys are present in `data`.
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Ensures no unexpected/extraneous keys exist in `data` (prevents schema pollution).
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validates basic email syntax and RFC max length (254 chars).
+    function isValidEmail(email) {
+      return email is string
+        && email.size() <= 254
+        && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Validates `YYYY-MM-DD` date-only format (format check only, not calendar logic).
+    function isValidDateOnlyString(dateStr) {
+      return dateStr is string
+        && dateStr.matches("^\\d{4}-\\d{2}-\\d{2}$");
+    }
+
+    // Validates local ISO-like datetime strings (`YYYY-MM-DDTHH:mm...`), max 40 chars.
+    function isValidLocalDateTimeString(dateStr) {
+      return dateStr is string
+        && dateStr.size() > 0
+        && dateStr.size() <= 40
+        && dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}.*$");
+    }
+
+    // Optional field helper: absent, null, or a string bounded by `maxLen`.
+    function isValidOptionalStringOrNull(data, field, maxLen) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // Optional field helper: absent, null, or a list bounded by `maxSize`.
+    function isValidOptionalList(data, field, maxSize) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is list && data[field].size() <= maxSize);
+    }
+
+    // Ensures `list` is a list containing at most `maxSize` elements.
+    function isValidList(list, maxSize) {
+      return list is list && list.size() <= maxSize;
+    }
+
+    // Reads the live self-cancellation dollar cap from `siteSettings/policy`
+    // (falls back to $500 if the policy doc or numeric field is missing).
+    function maxSelfCancelTotal() {
+      return exists(/databases/$(database)/documents/siteSettings/policy)
+        && 'maxSelfCancelTotal' in get(/databases/$(database)/documents/siteSettings/policy).data
+        && get(/databases/$(database)/documents/siteSettings/policy).data.maxSelfCancelTotal is number
+        ? get(/databases/$(database)/documents/siteSettings/policy).data.maxSelfCancelTotal
+        : 500;
+    }
+
+    // Reads the live cancellation mode from `siteSettings/policy`
+    // (defaults to `'before_accept_only'` if unset or unrecognized).
+    function cancelMode() {
+      return exists(/databases/$(database)/documents/siteSettings/policy)
+        && 'cancelMode' in get(/databases/$(database)/documents/siteSettings/policy).data
+        && get(/databases/$(database)/documents/siteSettings/policy).data.cancelMode in ['before_accept_only', 'hybrid', 'call_only']
+        ? get(/databases/$(database)/documents/siteSettings/policy).data.cancelMode
+        : 'before_accept_only';
+    }
+
+    // True when groceries/materials have not yet been marked purchased on an order.
+    function isNotGroceriesLocked(data) {
+      return !('gotGroceriesAt' in data)
+        || data.gotGroceriesAt == null
+        || data.gotGroceriesAt == '';
+    }
+
+    // True unless an admin explicitly paused online self-cancellation for the order.
+    function isCancelNotPaused(data) {
+      return !('customerCancelPaused' in data)
+        || data.customerCancelPaused != true;
+    }
+
+    // True for admin-created customer records not yet linked to any Auth UID.
+    function isUnlinkedCustomer(data) {
+      return !('uid' in data)
+        || data.uid == null
+        || data.uid == '';
+    }
+
+    // =========================================================================
+    // Domain Validators (Image Libraries, Customers, Orders)
+    // =========================================================================
+
+    // --- Image Libraries ---
+
+    // Validates admin-managed `savedImages` documents.
+    // Caps base64 data URLs at 700,000 chars (~700 KB) to stay well under
+    // Firestore's 1 MiB per-document limit while allowing jpeg/jpg/png/webp.
+    function isValidSavedImage(data) {
+      let requiredKeys = ['label', 'dataUrl', 'sourceType', 'createdAt'];
+      let allowedKeys = ['label', 'categoryId', 'dataUrl', 'sourceType', 'createdAt'];
+      return hasRequiredFields(data, requiredKeys)
+        && hasOnlyAllowedFields(data, allowedKeys)
+        && data.label is string
+        && data.label.size() >= 1
+        && data.label.size() <= 120
+        && isValidOptionalStringOrNull(data, 'categoryId', 128)
+        && data.dataUrl is string
+        && data.dataUrl.size() > 0
+        && data.dataUrl.size() <= 700000
+        && data.dataUrl.matches("^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$")
+        && data.sourceType in ['upload', 'online', 'url']
+        && data.createdAt is timestamp;
+    }
+
+    // Validates admin-managed `realPhotos` gallery documents shown on the Home page.
+    // `dishName` may be "" for general kitchen photos; `dataUrl` is capped at 700 KB.
+    function isValidRealPhoto(data) {
+      let keys = ['caption', 'dishName', 'dataUrl', 'createdAt'];
+      return hasRequiredFields(data, keys)
+        && hasOnlyAllowedFields(data, keys)
+        && data.caption is string
+        && data.caption.size() >= 1
+        && data.caption.size() <= 160
+        && data.dishName is string
+        && data.dishName.size() <= 80
+        && data.dataUrl is string
+        && data.dataUrl.size() >= 1
+        && data.dataUrl.size() <= 700000
+        && data.dataUrl.matches("^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$")
+        && data.createdAt is timestamp;
+    }
+
+    // --- Customers ---
+
+    // Shared field-level type and size checks for customer documents.
+    // - `preferredDietaryTags` and `preferredSpiceLevel` are optional/nullable
+    //   because existing records omit them, the features can be toggled off in
+    //   `siteSettings/operations`, and customers may save or clear them later.
+    // - `notes` is validated here for stored docs, but excluded from customer
+    //   create/update allowlists below so only admins can write internal notes.
+    function isValidCustomerFields(data) {
+      return data.uid is string
+        && data.uid.size() > 0
+        && data.uid.size() <= 128
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 120
+        && data.email is string
+        && data.email.size() <= 254
+        && (data.email == '' || isValidEmail(data.email))
+        && isValidOptionalStringOrNull(data, 'phone', 40)
+        && isValidOptionalStringOrNull(data, 'address', 500)
+        && isValidOptionalList(data, 'addresses', 50)
+        && isValidOptionalList(data, 'profiles', 50)
+        && isValidOptionalList(data, 'preferredDietaryTags', 30)
+        && isValidOptionalStringOrNull(data, 'preferredSpiceLevel', 40)
+        && isValidOptionalStringOrNull(data, 'notes', 5000);
+    }
+
+    // Validates customer self-registration (create).
+    // Pins `uid` to the caller, enforces token email match (or `""` if the auth
+    // provider supplied no email claim), and blocks admin-only `notes`.
+    function isValidCustomerCreate(data) {
+      return hasRequiredFields(data, ['uid', 'name', 'email'])
+        && hasOnlyAllowedFields(data, [
+          'uid',
+          'name',
+          'email',
+          'phone',
+          'address',
+          'addresses',
+          'profiles',
+          'preferredDietaryTags',
+          'preferredSpiceLevel',
+          'createdAt'
+        ])
+        && data.uid == request.auth.uid
+        && (
+          (request.auth.token.email == null && data.email == '')
+          || emailMatchesToken(data.email)
+        )
+        && (!('createdAt' in data) || data.createdAt == request.time)
+        && isValidCustomerFields(data);
+    }
+
+    // Validates customer self-updates across two permitted paths:
+    //   1. Already-linked account: `uid` cannot change; only customer-owned
+    //      contact/preset/preference fields may be modified (`createdAt` and
+    //      admin-only `notes` remain untouched).
+    //   2. First-time link: claims an unlinked admin-created customer record
+    //      whose stored lowercase email matches the caller's token email.
+    //      `next.email` must stay equal to `existing.email` while linking.
+    function isValidCustomerUpdate(existing, next) {
+      return isValidCustomerFields(next)
+        && hasRequiredFields(next, ['uid', 'name', 'email'])
+        && next.uid == request.auth.uid
+        && (
+          // Path 1: Already linked — uid stays immutable; customer fields only.
+          (
+            'uid' in existing
+            && existing.uid == request.auth.uid
+            && next.diff(existing).affectedKeys().hasOnly([
+              'name',
+              'email',
+              'phone',
+              'address',
+              'addresses',
+              'profiles',
+              'preferredDietaryTags',
+              'preferredSpiceLevel'
+            ])
+          )
+          // Path 2: First-time link of an unlinked admin-created record.
+          || (
+            isUnlinkedCustomer(existing)
+            && emailMatchesToken(existing.email)
+            && next.email == existing.email
+            && next.diff(existing).affectedKeys().hasOnly([
+              'uid',
+              'name',
+              'email',
+              'phone',
+              'address',
+              'addresses',
+              'profiles',
+              'preferredDietaryTags',
+              'preferredSpiceLevel'
+            ])
+          )
+        );
+    }
+
+    // --- Orders ---
+
+    // Validates a customer-submitted order on create.
+    // Enforces initial workflow state (`not_yet_accepted`, `unpaid`, zero
+    // discount/deposit), strict field allowlists (excluding all admin-only
+    // lifecycle, pause, decline, discount-note, and `changeLog` fields),
+    // ownership via `isCustomerOwner`, server `createdAt`, size/range bounds,
+    // and `totalAmount == subtotalAmount + fee + tax` within ±0.02 rounding.
+    function isValidCustomerOrderCreate(data) {
+      let requiredKeys = [
+        'orderNumber',
+        'customerId',
+        'customerName',
+        'customerEmail',
+        'customerPhone',
+        'eventDate',
+        'orderDateTime',
+        'deliveryDateTime',
+        'fulfillmentType',
+        'deliveryAddressLabel',
+        'deliveryAddress',
+        'status',
+        'items',
+        'subtotalAmount',
+        'orderDiscount',
+        'totalAmount',
+        'paymentStatus',
+        'depositAmount',
+        'paymentMethod',
+        'notes',
+        'createdAt'
+      ];
+      let allowedKeys = [
+        'orderNumber',
+        'customerId',
+        'customerName',
+        'customerEmail',
+        'customerPhone',
+        'eventDate',
+        'orderDateTime',
+        'deliveryDateTime',
+        'fulfillmentType',
+        'deliveryAddressLabel',
+        'deliveryAddress',
+        'status',
+        'items',
+        'subtotalAmount',
+        'deliveryFee',
+        'taxAmount',
+        'orderDiscount',
+        'totalAmount',
+        'paymentStatus',
+        'depositAmount',
+        'paymentMethod',
+        'spiceLevel',
+        'notes',
+        'createdAt'
+      ];
+      // Treat omitted optional fee/tax fields as 0 for the total reconciliation check.
+      let fee = ('deliveryFee' in data && data.deliveryFee is number) ? data.deliveryFee : 0;
+      let tax = ('taxAmount' in data && data.taxAmount is number) ? data.taxAmount : 0;
+      return hasRequiredFields(data, requiredKeys)
+        && hasOnlyAllowedFields(data, allowedKeys)
+        && data.orderNumber is string
+        && data.orderNumber.size() > 0
+        && data.orderNumber.size() <= 40
+        && data.customerId is string
+        && data.customerId.size() > 0
+        && data.customerId.size() <= 128
+        && isCustomerOwner(data.customerId)
+        && data.customerName is string
+        && data.customerName.size() > 0
+        && data.customerName.size() <= 120
+        && data.customerEmail is string
+        && data.customerEmail.size() <= 254
+        && (data.customerEmail == '' || isValidEmail(data.customerEmail))
+        && data.customerPhone is string
+        && data.customerPhone.size() <= 40
+        && isValidDateOnlyString(data.eventDate)
+        && isValidLocalDateTimeString(data.orderDateTime)
+        && (data.deliveryDateTime == null || isValidLocalDateTimeString(data.deliveryDateTime))
+        && data.fulfillmentType in ['pickup', 'delivery']
+        && data.deliveryAddressLabel is string
+        && data.deliveryAddressLabel.size() <= 120
+        && data.deliveryAddress is string
+        && data.deliveryAddress.size() <= 500
+        && data.status == 'not_yet_accepted'
+        && isValidList(data.items, 200)
+        && data.items.size() > 0
+        && data.subtotalAmount is number
+        && data.subtotalAmount >= 0
+        && data.subtotalAmount <= 1000000
+        && (!('deliveryFee' in data) || (data.deliveryFee is number && data.deliveryFee >= 0 && data.deliveryFee <= 10000))
+        && (!('taxAmount' in data) || (data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 100000))
+        && data.orderDiscount == 0
+        && data.totalAmount is number
+        && data.totalAmount >= 0
+        && math.abs(data.totalAmount - (data.subtotalAmount + fee + tax)) <= 0.02
+        && data.paymentStatus == 'unpaid'
+        && data.depositAmount == 0
+        && data.paymentMethod in ['zelle', 'cash', 'venmo', 'check', 'credit_card', 'debit_card', 'other']
+        && (!('spiceLevel' in data) || data.spiceLevel == null || (data.spiceLevel is string && data.spiceLevel.size() <= 40))
+        && data.notes is string
+        && data.notes.size() <= 2000
+        && data.createdAt == request.time;
+    }
+
+    // Validates customer-initiated updates on their own order (Hybrid Approval
+    // cancellation flow only; blocked once `gotGroceriesAt` is set).
+    // Note: `minHoursBeforeEventForSelfCancel` is enforced client-side in
+    // `src/lib/cancelPolicy.ts`.
+    function isValidCustomerOrderUpdate(existing, next) {
+      let affected = next.diff(existing).affectedKeys();
+      return isCustomerOwner(existing.customerId)
+        && isNotGroceriesLocked(existing)
+        && (
+          // Branch 1 — Instant cancel while still `not_yet_accepted`.
+          // Allowed whenever mode != 'call_only', order isn't paused, and
+          // total is strictly below `maxSelfCancelTotal()`. Forces non-override
+          // and non-forfeited flags; `cancelReason` is required & capped at 1000
+          // chars to prevent oversized/DoS payloads.
+          (
+            existing.status == 'not_yet_accepted'
+            && cancelMode() != 'call_only'
+            && isCancelNotPaused(existing)
+            && existing.totalAmount is number
+            && existing.totalAmount < maxSelfCancelTotal()
+            && next.status == 'cancelled'
+            && next.cancelledByAdminOverride == false
+            && next.depositForfeited == false
+            && next.cancelReason is string
+            && next.cancelReason.size() > 0
+            && next.cancelReason.size() <= 1000
+            && isValidLocalDateTimeString(next.cancelledAt)
+            && affected.hasOnly([
+              'status',
+              'cancelledAt',
+              'cancelledByAdminOverride',
+              'depositForfeited',
+              'cancelReason'
+            ])
+          )
+          // Branch 2 — Submit a cancellation request on an `accepted` order.
+          // Allowed only when live `cancelMode()` is `'hybrid'`, order isn't
+          // paused, no request is already pending, and total < `maxSelfCancelTotal()`.
+          // `cancelRequestReason` is optional (may be "") and capped at 1000 chars.
+          || (
+            existing.status == 'accepted'
+            && cancelMode() == 'hybrid'
+            && isCancelNotPaused(existing)
+            && (!('cancelRequested' in existing) || existing.cancelRequested != true)
+            && existing.totalAmount is number
+            && existing.totalAmount < maxSelfCancelTotal()
+            && next.cancelRequested == true
+            && isValidLocalDateTimeString(next.cancelRequestedAt)
+            && next.cancelRequestReason is string
+            && next.cancelRequestReason.size() <= 1000
+            && affected.hasOnly([
+              'cancelRequested',
+              'cancelRequestedAt',
+              'cancelRequestReason'
+            ])
+          )
+          // Branch 3 — Withdraw a pending cancellation request on an `accepted` order.
+          // Clears the three request fields back to inactive. Intentionally omits
+          // policy/pause/total checks so a customer can always cancel their own
+          // pending request even if settings changed after they submitted it.
+          || (
+            existing.status == 'accepted'
+            && 'cancelRequested' in existing
+            && existing.cancelRequested == true
+            && next.cancelRequested == false
+            && next.cancelRequestedAt == null
+            && next.cancelRequestReason == ''
+            && affected.hasOnly([
+              'cancelRequested',
+              'cancelRequestedAt',
+              'cancelRequestReason'
+            ])
+          )
+        );
+    }
+
+    // =========================================================================
+    // Public Catalog & Settings
+    // =========================================================================
+
+    // Menu categories (non-PII storefront data).
+    match /categories/{docId} {
+      // Anyone browsing the storefront can read categories.
+      allow read: if true;
+      // Only the admin can create, edit, or delete categories.
+      allow write: if isAdmin();
+    }
+
+    // Menu items (non-PII storefront data; stores copied `imageUrl` from savedImages).
+    match /menuItems/{docId} {
+      // Anyone browsing the storefront can read menu items.
+      allow read: if true;
+      // Only the admin can create, edit, or delete menu items.
+      allow write: if isAdmin();
+    }
+
+    // Public site configuration (`business`, `policy`, `operations`, `availability`,
+    // `customOptions`, `schedules`) — contains no customer PII.
+    match /siteSettings/{docId} {
+      // Storefront pages and Checkout need public read access to settings/policy.
+      allow read: if true;
+      // Only the admin can modify site configuration.
+      allow write: if isAdmin();
+    }
+
+    // =========================================================================
+    // Image Libraries
+    // =========================================================================
+
+    // Admin-only reusable dish photo library (customers never query this directly;
+    // selected images are copied into public `menuItems/{docId}.imageUrl`).
+    match /savedImages/{docId} {
+      // Admin-only library browsing and deletion.
+      allow read, delete: if isAdmin();
+
+      // Admin creates require full schema validation and server `createdAt`.
+      allow create: if isAdmin()
+        && isValidSavedImage(request.resource.data)
+        && request.resource.data.createdAt == request.time;
+
+      // Admin updates require full schema validation and immutable `createdAt`.
+      allow update: if isAdmin()
+        && isValidSavedImage(request.resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt;
+    }
+
+    // Public gallery of authentic homemade kitchen photos shown on the Home page.
+    match /realPhotos/{docId} {
+      // Storefront visitors can view the gallery (contains no PII).
+      allow read: if true;
+      // Only the admin can delete gallery photos.
+      allow delete: if isAdmin();
+
+      // Admin creates require full schema validation and server `createdAt`.
+      allow create: if isAdmin()
+        && isValidRealPhoto(request.resource.data)
+        && request.resource.data.createdAt == request.time;
+
+      // Admin updates require full schema validation and immutable `createdAt`.
+      allow update: if isAdmin()
+        && isValidRealPhoto(request.resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt;
+    }
+
+    // Editable storefront showcase photos & card copy (Home, About, Menu, Login).
+    match /showcaseMedia/{slotId} {
+      allow read: if true;
+      allow delete: if isAdmin();
+      allow create, update: if isAdmin()
+        && hasOnlyAllowedFields(request.resource.data, ['dataUrl', 'title', 'subtitle', 'alt', 'updatedAt'])
+        && request.resource.data.dataUrl is string
+        && (
+          request.resource.data.dataUrl == ''
+          || (
+            request.resource.data.dataUrl.size() <= 700000
+            && request.resource.data.dataUrl.matches("^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$")
+          )
+        )
+        && request.resource.data.title is string
+        && request.resource.data.title.size() <= 120
+        && request.resource.data.subtitle is string
+        && request.resource.data.subtitle.size() <= 240
+        && request.resource.data.alt is string
+        && request.resource.data.alt.size() <= 200
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    // =========================================================================
+    // Customers
+    // =========================================================================
+
+    // Customer contact records and saved checkout presets (contains PII).
+    match /customers/{docId} {
+      // Admin can read all; customers can read only their linked UID doc or a
+      // doc whose stored lowercase email matches their Auth token email (needed
+      // by `syncCustomerAccount` to locate and link unlinked admin-created docs).
+      allow read: if isAdmin()
+        || (isAuthenticated() && (
+          ('uid' in resource.data && resource.data.uid == request.auth.uid)
+          || ('email' in resource.data && emailMatchesToken(resource.data.email))
+        ));
+
+      // Admin can create freely; signed-in users can create only their own record.
+      allow create: if isAdmin()
+        || (isAuthenticated() && isValidCustomerCreate(request.resource.data));
+
+      // Admin can update freely; signed-in users can update only their own
+      // record or perform a one-time link of a matching unlinked record.
+      allow update: if isAdmin()
+        || (isAuthenticated() && isValidCustomerUpdate(resource.data, request.resource.data));
+
+      // Only the admin can delete customer records (preserves order history).
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // Orders
+    // =========================================================================
+
+    // Catering orders and lifecycle tracking (contains PII).
+    match /orders/{docId} {
+      // Admin can read all; customers can read only orders owned by their UID
+      // or linked customer document.
+      allow read: if isAdmin()
+        || isCustomerOwner(resource.data.customerId);
+
+      // Admin can create freely; signed-in users can submit validated new orders
+      // scoped to their own `customerId`.
+      allow create: if isAdmin()
+        || (isAuthenticated() && isValidCustomerOrderCreate(request.resource.data));
+
+      // Admin can update freely; customers can only execute the 3 cancellation
+      // branches defined in `isValidCustomerOrderUpdate` (which enforces auth/ownership).
+      allow update: if isAdmin()
+        || isValidCustomerOrderUpdate(resource.data, request.resource.data);
+
+      // Only the admin can delete orders.
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // Default Deny
+    // =========================================================================
+
+    // Explicitly deny all reads and writes to any path not matched above
+    // (defense-in-depth alongside Firestore's implicit deny behavior).
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
